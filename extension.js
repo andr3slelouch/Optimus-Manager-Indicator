@@ -17,581 +17,300 @@ import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
-import Soup from 'gi://Soup';
 import St from 'gi://St';
 
-import {Extension, gettext as _, ngettext as __} from 'resource:///org/gnome/shell/extensions/extension.js';
+import {Extension, gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
-import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 
-import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import {Button} from 'resource:///org/gnome/shell/ui/panelMenu.js';
-//import ByteArray from 'bytearray';
-import Gtk from 'gi://Gtk';
-//import ExtensionUtils from 'extensionUtils';
-
-import Gettext from 'gettext';
-import {Switch} from './prime.js';
-
-import * as Fromxml from './fromxml.js';
-
-let timeout, statusIcon, panelGpuTemperatureText, panelGpuUtilizationText, panelGpuMemoryText;
+const REFRESH_SECONDS = 2;
 
 /**
- * This is our Optimus Manager Indicator instance.
+ * Run a command asynchronously and resolve with its trimmed stdout.
+ * Resolves with "" if the command is missing or fails.
  */
-let optimusManagerIndicator;
+function run(argv, cancellable = null) {
+    return new Promise(resolve => {
+        let proc;
+        try {
+            proc = Gio.Subprocess.new(argv,
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
+        } catch (e) {
+            resolve('');
+            return;
+        }
+        proc.communicate_utf8_async(null, cancellable, (p, res) => {
+            try {
+                const [, stdout] = p.communicate_utf8_finish(res);
+                resolve(p.get_successful() ? (stdout ?? '').trim() : '');
+            } catch (e) {
+                resolve('');
+            }
+        });
+    });
+}
 
 /**
- * Optimus Manager Dialog Class:
- * Dialog for asking confirmation to the user for switching profiles
+ * Detect which GPU switching tool is installed and the current mode.
+ * Returns {tool, mode} where mode is intel|hybrid|nvidia|"" (unknown).
+ */
+async function detectBackend(cancellable) {
+    const normalize = m => ({
+        integrated: 'intel',
+        intel: 'intel',
+        'on-demand': 'hybrid',
+        hybrid: 'hybrid',
+        nvidia: 'nvidia',
+    })[m.toLowerCase()] ?? '';
+
+    if (GLib.find_program_in_path('optimus-manager')) {
+        const out = await run(['optimus-manager', '--print-mode'], cancellable);
+        const match = out.match(/Current GPU mode\s*:\s*(\S+)/i);
+        return {tool: 'optimus-manager', mode: normalize(match?.[1] ?? '')};
+    }
+    if (GLib.find_program_in_path('envycontrol')) {
+        const out = await run(['envycontrol', '--query'], cancellable);
+        return {tool: 'envycontrol', mode: normalize(out.split('\n').pop() ?? '')};
+    }
+    if (GLib.find_program_in_path('prime-select')) {
+        const out = await run(['prime-select', 'query'], cancellable);
+        return {tool: 'prime-select', mode: normalize(out)};
+    }
+    return {tool: null, mode: ''};
+}
+
+function switchCommand(tool, mode) {
+    switch (tool) {
+    case 'optimus-manager':
+        return ['optimus-manager', '--no-confirm', '--switch', mode];
+    case 'envycontrol':
+        return ['pkexec', 'envycontrol', '-s', mode === 'intel' ? 'integrated' : mode];
+    case 'prime-select':
+        return ['pkexec', 'prime-select', mode === 'hybrid' ? 'on-demand' : mode];
+    default:
+        return null;
+    }
+}
+
+/**
+ * Confirmation dialog for switching GPU mode.
  */
 const OptimusManagerDialog = GObject.registerClass(
-    class OptimusManagerDialog extends ModalDialog.ModalDialog {
-        _init(mode) {
-            super._init({
-                styleClass: "extension-dialog",
-            });
-            this._mode = mode;
-            this._switching = {};
-            this._detectDistro();
+class OptimusManagerDialog extends ModalDialog.ModalDialog {
+    _init(tool, mode) {
+        super._init({styleClass: 'extension-dialog'});
+        this._tool = tool;
+        this._mode = mode;
 
-            if (this._switching["distro"] == "ubuntu-based") {
-                this.switch = new Prime.Switch();
-            }
+        const needsReboot = tool !== 'optimus-manager';
+        const content = new ModalDialog.MessageDialogContent({
+            title: needsReboot
+                ? _('Switch to %s? A reboot is required to apply it.').replace('%s', mode.toUpperCase())
+                : _('Restart X server to switch on %s?').replace('%s', mode.toUpperCase()),
+        });
+        this.contentLayout.add_child(content);
 
-            this.setButtons([
-                {
-                    label: _("No"),
-                    action: this._onNoButtonPressed.bind(this),
-                    key: Clutter.Escape,
-                },
-                {
-                    label: _("Yes"),
-                    action: this._onYesButtonPressed.bind(this),
-                    default: true,
-                },
-            ]);
+        this.setButtons([
+            {label: _('No'), action: () => this.close(), key: Clutter.KEY_Escape},
+            {label: _('Yes'), action: () => this._switch(), default: true},
+        ]);
+    }
 
-            let content = new ModalDialog.MessageDialogContent({
-                title: _("Restart X server to switch on ") + this._mode + "?",
-            });
-
-            this.contentLayout.add(content);
-        }
-
-        _onNoButtonPressed() {
-            this.close();
-            this._invocation.return_value(GLib.Variant.new("(s)", ["cancelled"]));
-        }
-
-        _onYesButtonPressed() {
-            if (this._switching["distro"] == "arch-based") {
-                GLib.spawn_command_line_sync("prime-offload");
-                GLib.spawn_command_line_sync(this._switching[this._mode]);
-            } else if (this._switching["distro"] == "ubuntu-based") {
-                this.switch.switch(
-                    this._switching[this._mode],
-                    function (e) {
-                        log("logout on gpu switch enabled, logging out");
-                        this.logout();
-                    }.bind(this)
-                );
-                this.close();
-            }
-        }
-
-        _detectDistro() {
-            var switchCommandsDict = {
-                archBased: {
-                    nvidia: "optimus-manager --no-confirm --switch nvidia",
-                    hybrid: "optimus-manager --no-confirm --switch hybrid",
-                    intel: "optimus-manager --no-confirm --switch intel",
-                    distro: "arch-based",
-                },
-                ubuntuBased: {
-                    nvidia: "nvidia",
-                    hybrid: "on-demand",
-                    intel: "intel",
-                    distro: "ubuntu-based",
-                },
-            };
-            /*var [ok, detectOptimus, detectErr, exit] = GLib.spawn_command_line_sync(
-                "/bin/bash -c \"whereis optimus-manager | awk -F: '{print $2}'\""
-            );
-            var [ok, detectPrimeSelect, detectErr, exit] = GLib.spawn_command_line_sync(
-                "/bin/bash -c \"whereis prime-select | awk -F: '{print $2}'\""
-            );
-            detectOptimus = ByteArray.toString(detectOptimus).replace("\n", "");
-            detectPrimeSelect = ByteArray.toString(detectPrimeSelect).replace("\n", "");*/
-
-            const detectOptimusCommand = "/bin/bash -c \"whereis optimus-manager | awk -F: '{print $2}'\"";
-            const detectPrimeSelectCommand = "/bin/bash -c \"whereis prime-select | awk -F: '{print $2}'\"";
-
-            const [ok1, detectOptimusBytes, err1, exit1] = GLib.spawn_command_line_sync(detectOptimusCommand);
-            const detectOptimus = String.fromCharCode.apply(null, detectOptimusBytes).replace("\n", "");
-
-            const [ok2, detectPrimeSelectBytes, err2, exit2] = GLib.spawn_command_line_sync(detectPrimeSelectCommand);
-            const detectPrimeSelect = String.fromCharCode.apply(null, detectPrimeSelectBytes).replace("\n", "");
-
-
-            if (detectOptimus !== "") {
-                this._switching = switchCommandsDict["archBased"];
-            } else if (detectPrimeSelect !== "") {
-                this._switching = switchCommandsDict["ubuntuBased"];
-            }
+    _switch() {
+        this.close();
+        const argv = switchCommand(this._tool, this._mode);
+        if (!argv)
+            return;
+        try {
+            if (this._tool === 'optimus-manager' && GLib.find_program_in_path('prime-offload'))
+                Gio.Subprocess.new(['prime-offload'], Gio.SubprocessFlags.NONE);
+            Gio.Subprocess.new(argv, Gio.SubprocessFlags.NONE);
+        } catch (e) {
+            Main.notifyError(_('Optimus Manager Indicator'), e.message);
         }
     }
-);
-
-export default class OptimusManagerExtension extends Extension {
-    constructor(metadata) {
-        super(metadata);
-    }
-
-    init(){
-        String.prototype.format = Format.format;
-    }
-
-    enable(){
-        this.optimusManagerIndicator = new OptimusManagerIndicator(this);
-        Main.panel.addToStatusArea(
-            "optimus-manager-indicator",
-            this.optimusManagerIndicator
-        );
-        //positionchanged
-        //this.optimusManagerIndicator._positionChanged();
-    }
-
-    disable(){
-        this.optimusManagerIndicator.destroy();
-        this.optimusManagerIndicator = null;
-    }
-}
+});
 
 /**
- * Optimus Manager Indicator Class
+ * Panel indicator.
  */
 const OptimusManagerIndicator = GObject.registerClass(
-    {
-        _temp: null,
-    },
+class OptimusManagerIndicator extends PanelMenu.Button {
+    _init(ext) {
+        super._init(0.0, 'OptimusManagerIndicator');
+        this._ext = ext;
+        this._settings = ext.getSettings();
+        this._cancellable = new Gio.Cancellable();
+        this._timeoutId = 0;
+        this._busy = false;
+        this._tool = null;
+        this._mode = '';
 
-    class OptimusManagerIndicator extends Button {
-        /*constructor(metadata) {
-            super(metadata);
-        }*/
-        //class OptimusManagerIndicator extends PanelMenu.Button {
-        /*enable() {
-            this._addIndicator();
-            Main.panel.addToStatusArea(
-                "optimus-manager-indicator",
-                optimusManagerIndicator
-            );
-        }
+        this._box = new St.BoxLayout({style_class: 'panel-status-menu-box'});
+        this.add_child(this._box);
 
-        disable() {
-            Mainloop.source_remove(timeout);
-            optimusManagerIndicator.destroy();
-            panelGpuTemperatureText.destroy();
-            panelGpuUtilizationText.destroy();
-            panelGpuMemoryText.destroy();
-        }*/
+        this._statusIcon = new St.Icon({style_class: 'system-status-icon'});
+        this._tempLabel = this._makeLabel();
+        this._utilIcon = this._makeIcon('card-symbolic.svg');
+        this._utilLabel = this._makeLabel();
+        this._memIcon = this._makeIcon('ram-symbolic.svg');
+        this._memLabel = this._makeLabel();
+        [this._statusIcon, this._tempLabel, this._utilIcon, this._utilLabel,
+            this._memIcon, this._memLabel].forEach(a => this._box.add_child(a));
 
-        _setIcon(iconName) {
-            if (iconName === "error") {
-                this.iconName = iconName;
-                statusIcon = new St.Icon({
-                    icon_name: "action-unavailable-symbolic.symbolic",
-                    style_class: "system-status-icon",
-                });
+        this._setIcon('nvidia');
+        this._buildMenu();
+
+        this._settingsId = this._settings.connect('changed', () => this._applySettings());
+        this._applySettings();
+
+        this._init_async().catch(logError);
+    }
+
+    async _init_async() {
+        const {tool, mode} = await detectBackend(this._cancellable);
+        if (this._cancellable.is_cancelled())
+            return;
+        this._tool = tool;
+        this._mode = mode;
+        if (mode)
+            this._setIcon(mode);
+        this._updateMenu();
+        this._applySettings();
+    }
+
+    _makeLabel() {
+        return new St.Label({
+            y_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
+            text: '',
+            style: 'padding: 0 2px;',
+        });
+    }
+
+    _makeIcon(file) {
+        return new St.Icon({
+            style_class: 'system-status-icon',
+            gicon: Gio.icon_new_for_string(`${this._ext.path}/icons/${file}`),
+        });
+    }
+
+    _setIcon(mode) {
+        this._statusIcon.gicon = Gio.icon_new_for_string(
+            `${this._ext.path}/icons/primeindicator${mode}symbolic.svg`);
+    }
+
+    _buildMenu() {
+        const item = (label, icon, cb) => {
+            const it = new PopupMenu.PopupImageMenuItem(label,
+                Gio.icon_new_for_string(`${this._ext.path}/icons/${icon}`));
+            it.connect('activate', cb);
+            this.menu.addMenuItem(it);
+            return it;
+        };
+
+        this._nvidiaSettingsItem = item(_('NVIDIA Settings'), 'primeindicatornvidiasymbolic.svg', () => {
+            try {
+                Gio.Subprocess.new(['nvidia-settings'], Gio.SubprocessFlags.NONE);
+            } catch (e) {
+                Main.notifyError(_('Optimus Manager Indicator'), e.message);
             }
-            this.iconName = iconName;
-            statusIcon.gicon = Gio.icon_new_for_string(
-                this._extension.dir.get_child("icons").get_path() +
-                "/primeindicator" +
-                iconName +
-                "symbolic.svg"
-            );
-            statusIcon.set_gicon(
-                Gio.icon_new_for_string(
-                    this._extension.dir.get_child("icons").get_path() +
-                    "/primeindicator" +
-                    iconName +
-                    "symbolic.svg"
-                )
-            );
-        }
+        });
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-        _init(ext) {
-        //_addIndicator() {
-            super._init(null, "OptimusManagerIndicator");
-            this._extension = ext
+        const open = mode => () => new OptimusManagerDialog(this._tool, mode).open(global.get_current_time());
+        this._switchItems = {
+            intel: item(_('Switch to INTEL'), 'primeindicatorintelsymbolic.svg', open('intel')),
+            hybrid: item(_('Switch to HYBRID'), 'primeindicatorhybridsymbolic.svg', open('hybrid')),
+            nvidia: item(_('Switch to NVIDIA'), 'primeindicatornvidiasymbolic.svg', open('nvidia')),
+        };
+        this._updateMenu();
+    }
 
-            /**
-             * Construct the status icon and add it to the panel.
-             */
-            statusIcon = new St.Icon({
-                style_class: "system-status-icon",
+    _updateMenu() {
+        this._nvidiaSettingsItem.visible =
+            this._mode !== 'intel' && !!GLib.find_program_in_path('nvidia-settings');
+        for (const [mode, it] of Object.entries(this._switchItems))
+            it.visible = !!this._tool && mode !== this._mode;
+    }
+
+    _applySettings() {
+        const s = this._settings;
+        // Monitoring only makes sense when the NVIDIA GPU is powered, unless forced.
+        const monitor = s.get_boolean('forced-mode') || (this._mode !== 'intel' && this._mode !== '');
+
+        this._tempLabel.visible = monitor && s.get_boolean('show-gpu-temperature');
+        this._utilIcon.visible = this._utilLabel.visible = monitor && s.get_boolean('show-gpu-utilization');
+        this._memIcon.visible = this._memLabel.visible = monitor && s.get_boolean('show-gpu-memory-utilization');
+
+        if (this._mode && !(this._mode === 'hybrid' && s.get_boolean('dynamic-hybrid-icon')))
+            this._setIcon(this._mode);
+
+        const needPolling = this._tempLabel.visible || this._utilLabel.visible ||
+            this._memLabel.visible || (this._mode === 'hybrid' && s.get_boolean('dynamic-hybrid-icon'));
+
+        if (needPolling && !this._timeoutId) {
+            this._refresh();
+            this._timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, REFRESH_SECONDS, () => {
+                this._refresh();
+                return GLib.SOURCE_CONTINUE;
             });
-            panelGpuTemperatureText = new St.Label({
-                y_expand: true,
-                y_align: Clutter.ActorAlign.CENTER,
-                text: "",
-            });
-            panelGpuUtilizationText = new St.Label({
-                y_expand: true,
-                y_align: Clutter.ActorAlign.CENTER,
-                text: "",
-            });
-            panelGpuMemoryText = new St.Label({
-                y_expand: true,
-                y_align: Clutter.ActorAlign.CENTER,
-                text: "",
-            });
-
-            this._detectPrimeState();
-
-            let settings = this._extension.getSettings();
-            let forcedMode = settings.get_boolean("forced-mode");
-            let showGPUTemp = settings.get_boolean("show-gpu-temperature");
-            let showGPUUtilization = settings.get_boolean("show-gpu-utilization");
-            let showGPUMemoryUtilization = settings.get_boolean(
-                "show-gpu-memory-utilization"
-            );
-
-            let topBox = new St.BoxLayout({
-                vertical: false,
-                style_class: "panel-status-menu-box",
-            });
-            topBox.add_child(statusIcon);
-
-            if (this.gpu_mode !== "intel") {
-                if (forcedMode || showGPUTemp) {
-                    topBox.add_child(panelGpuTemperatureText);
-                }
-                if (showGPUUtilization) {
-                    let gpuUtilizationIcon = new St.Icon({
-                        style_class: "system-status-icon",
-                    });
-                    gpuUtilizationIcon.gicon = Gio.icon_new_for_string(
-                        this._extension.dir.get_child("icons").get_path() + "/card-symbolic.svg"
-                    );
-                    topBox.add_child(gpuUtilizationIcon);
-                    topBox.add_child(panelGpuUtilizationText);
-                }
-                if (showGPUMemoryUtilization) {
-                    let gpuMemoryUtilizationIcon = new St.Icon({
-                        style_class: "system-status-icon",
-                    });
-                    gpuMemoryUtilizationIcon.gicon = Gio.icon_new_for_string(
-                        this._extension.dir.get_child("icons").get_path() + "/ram-symbolic.svg"
-                    );
-                    topBox.add_child(gpuMemoryUtilizationIcon);
-                    topBox.add_child(panelGpuMemoryText);
-                }
-            }
-
-            this.add_child(topBox);
-
-            /**
-             * Create all menu items.
-             */
-
-            this.nvidiaProfiles = new PopupMenu.PopupImageMenuItem(
-                _("NVIDIA PRIME Profiles"),
-                Gio.icon_new_for_string(
-                    this._extension.dir.get_child("icons").get_path() +
-                    "/primeindicatornvidiasymbolic.svg"
-                )
-            );
-            this.switchIntel = new PopupMenu.PopupImageMenuItem(
-                _("Switch to INTEL"),
-                Gio.icon_new_for_string(
-                    this._extension.dir.get_child("icons").get_path() +
-                    "/primeindicatorintelsymbolic.svg"
-                )
-            );
-            this.switchHybrid = new PopupMenu.PopupImageMenuItem(
-                _("Switch to HYBRID"),
-                Gio.icon_new_for_string(
-                    this._extension.dir.get_child("icons").get_path() +
-                    "/primeindicatorhybridsymbolic.svg"
-                )
-            );
-            this.switchNvidia = new PopupMenu.PopupImageMenuItem(
-                _("Switch to NVIDIA"),
-                Gio.icon_new_for_string(
-                    this._extension.dir.get_child("icons").get_path() +
-                    "/primeindicatornvidiasymbolic.svg"
-                )
-            );
-            /**
-             * Add the menu items and some separators to the popup menu.
-             */
-            this.menu.addMenuItem(this.nvidiaProfiles);
-            this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-            this.menu.addMenuItem(this.switchIntel);
-            this.menu.addMenuItem(this.switchHybrid);
-            this.menu.addMenuItem(this.switchNvidia);
-
-            /**
-             * Connect some actions to the menu items.
-             */
-            this.nvidiaProfiles.connect(
-                "activate",
-                Function.prototype.bind(this, function () {
-                    GLib.spawn_command_line_async(nvidiaSettings);
-                })
-            );
-            this.switchIntel.connect(
-                "activate",
-                Function.prototype.bind(this, function () {
-                    let dialog = new OptimusManagerDialog("intel");
-                    dialog.open(global.get_current_time());
-                })
-            );
-            this.switchHybrid.connect(
-                "activate",
-                Function.prototype.bind(this, function () {
-                    let dialog = new OptimusManagerDialog("hybrid");
-                    dialog.open(global.get_current_time());
-                })
-            );
-            this.switchNvidia.connect(
-                "activate",
-                Function.prototype.bind(this, function () {
-                    let dialog = new OptimusManagerDialog("nvidia");
-                    dialog.open(global.get_current_time());
-                })
-            );
-            this._setMode(this.gpu_mode);
-        }
-
-        _setIndicatorVisibility(visible) {
-            this.visible = visible;
-        }
-
-        _setMode(mode) {
-            this._setTempMode(mode);
-            this._setMenuMode(mode);
-
-            this.gpu_mode = mode;
-        }
-
-        _detectPrimeState() {
-            let settings = this._extension.getSettings();
-            let forcedMode = settings.get_boolean("forced-mode");
-            if (forcedMode) {
-                this.gpu_mode = "forced";
-                this._setIcon("nvidia");
-            } else {
-
-                const optimusManagerCommand = "/bin/bash -c \"optimus-manager --print-mode | grep 'Current GPU mode' | awk '{print $5}'\"";
-                const nvidiaSmiCommand = "/bin/bash -c \"nvidia-smi -q -d TEMPERATURE | grep 'GPU Current Temp' | awk '{print $5}'\"";
-
-                let optimusManagerOut = "";
-                let optimusManagerErr = "";
-                let nvidiaSmiOut = "";
-                let nvidiaSmiErr = "";
-
-                let [ok1, optimusManagerOutputBytes, err1, exit1] = GLib.spawn_command_line_sync(optimusManagerCommand);
-                optimusManagerOut = String.fromCharCode.apply(null, optimusManagerOutputBytes).replace("\n", "");
-
-                if (optimusManagerOut === "") {
-                    let [ok2, optimusManagerOutputBytes, optimusManagerErrBytes, exit2] = GLib.spawn_command_line_sync('/bin/bash -c "prime-select query"');
-                    optimusManagerOut = String.fromCharCode.apply(null, optimusManagerOutputBytes).replace("\n", "");
-                    optimusManagerErr = String.fromCharCode.apply(null, optimusManagerErrBytes).replace("\n", "");
-                }
-
-                let [ok3, nvidiaSmiOutputBytes, err3, exit3] = GLib.spawn_command_line_sync(nvidiaSmiCommand);
-                nvidiaSmiOut = String.fromCharCode.apply(null, nvidiaSmiOutputBytes).replace("\n", "");
-
-                if (optimusManagerOut === "integrated") {
-                    optimusManagerOut = "intel";
-                } else if (optimusManagerOut === "on-demand") {
-                    optimusManagerOut = "hybrid";
-                }
-
-                if (optimusManagerErr === "" && optimusManagerOut !== "") {
-                    this.gpu_mode = optimusManagerOut;
-                    this._setIcon(this.gpu_mode);
-                } else if (optimusManagerErr !== "" && nvidiaSmiOut !== "") {
-                    this.gpu_mode = "nvidia";
-                    this._setIcon(this.gpu_mode);
-                } else {
-                    this.gpu_mode = "error";
-                    this._setIcon(this.gpu_mode);
-                }
-            }
-        }
-
-        _setMenuMode(mode) {
-            switch (mode) {
-                case "intel":
-                    this.nvidiaProfiles.visible = false;
-                    this.nvidiaProfiles.setSensitive(false);
-                    this.switchIntel.visible = false;
-                    this.switchIntel.setSensitive(false);
-                    this.switchHybrid.visible = true;
-                    this.switchHybrid.setSensitive(true);
-                    this.switchNvidia.visible = true;
-                    this.switchNvidia.setSensitive(true);
-                    break;
-
-                case "hybrid":
-                    this.nvidiaProfiles.visible = true;
-                    this.nvidiaProfiles.setSensitive(true);
-                    this.switchIntel.visible = true;
-                    this.switchIntel.setSensitive(true);
-                    this.switchHybrid.visible = false;
-                    this.switchHybrid.setSensitive(false);
-                    this.switchNvidia.visible = true;
-                    this.switchNvidia.setSensitive(true);
-                    break;
-
-                case "nvidia":
-                    this.nvidiaProfiles.visible = true;
-                    this.nvidiaProfiles.setSensitive(true);
-                    this.switchIntel.visible = true;
-                    this.switchIntel.setSensitive(true);
-                    this.switchHybrid.visible = true;
-                    this.switchHybrid.setSensitive(true);
-                    this.switchNvidia.visible = false;
-                    this.switchNvidia.setSensitive(false);
-                    break;
-
-                case "forced":
-                    this.nvidiaProfiles.visible = true;
-                    this.nvidiaProfiles.setSensitive(true);
-                    this.switchIntel.visible = true;
-                    this.switchIntel.setSensitive(true);
-                    this.switchHybrid.visible = true;
-                    this.switchHybrid.setSensitive(true);
-                    this.switchNvidia.visible = true;
-                    this.switchNvidia.setSensitive(true);
-                    break;
-
-                default:
-                    this._setIcon("intel");
-
-                    try {
-                        throw Error('You\'re not using GDM-PRIME');
-                    } catch (e) {
-                        Main.notifyError('Optimus Manager Error', e.message);
-                    }
-
-                    //Main.notifyError("You're not using GDM-PRIME"));
-                    this.nvidiaProfiles.visible = true;
-                    this.nvidiaProfiles.setSensitive(true);
-                    this.switchIntel.visible = true;
-                    this.switchIntel.setSensitive(true);
-                    this.switchHybrid.visible = true;
-                    this.switchHybrid.setSensitive(true);
-                    this.switchNvidia.visible = true;
-                    this.switchNvidia.setSensitive(true);
-                    break;
-            }
-        }
-
-        _setTempMode(mode) {
-            switch (mode) {
-                case "intel":
-                    break;
-
-                case "hybrid":
-                case "on-demand":
-                case "nvidia":
-                case "forced":
-
-                    //let safeTimeout = Math.min(this._refresh_rate, 2147483);
-                    timeout = GLib.timeout_add_seconds(
-                        GLib.PRIORITY_DEFAULT, 2.0, this._setTemp.bind(this));
-                    //timeout = Mainloop.timeout_add_seconds(2.0, this._setTemp.bind(this));
-                    break;
-
-                default:
-                    break;
-            }
-        }
-
-
-        _setTemp() {
-            let settings = this._extension.getSettings();
-            let dynamicHybridMode = settings.get_boolean("dynamic-hybrid-icon");
-
-            this.xmlText = ""
-            let smi_proc = Gio.Subprocess.new(
-                ['/bin/bash', '-c', 'nvidia-smi -q -x'],
-                Gio.SubprocessFlags.STDOUT_PIPE
-            );
-            smi_proc.communicate_utf8_async(null, null, (proc, res) => {
-                try {
-                    let [, stdout, ] = proc.communicate_utf8_finish(res);
-
-                    if (proc.get_successful()) {
-                        let xmlParsed = Fromxml.fromXML(stdout);
-
-                        let gpuUtilization = xmlParsed.nvidia_smi_log.gpu.utilization.gpu_util;
-                        let gpuMemUtilization = xmlParsed.nvidia_smi_log.gpu.utilization.memory_util;
-                        let gpuTemperature = xmlParsed.nvidia_smi_log.gpu.temperature.gpu_temp;
-
-                        panelGpuTemperatureText.set_text(gpuTemperature);
-                        panelGpuUtilizationText.set_text(gpuUtilization);
-                        panelGpuMemoryText.set_text(gpuMemUtilization);
-                        //
-                        if ((this.gpu_mode == "hybrid") && dynamicHybridMode) {
-                            let mode = "";
-                            if (gpuUtilization == "0 %" && gpuMemUtilization == "0 %") {
-                                mode = "intel";
-                            } else {
-                                mode = "nvidia";
-                            }
-                            statusIcon.set_gicon(
-                                Gio.icon_new_for_string(
-                                    this._extension.dir.get_child("icons").get_path() +
-                                    "/primeindicator" +
-                                    mode +
-                                    "symbolic.svg"
-                                )
-                            );
-                        }
-                    } else {
-                        log('nvidia-smi process failed');
-                        throw new Error(stderr);
-                    }
-                } catch (e) {
-                    logError(e);
-                }
-            });
-
-            return GLib.SOURCE_CONTINUE;
+        } else if (!needPolling && this._timeoutId) {
+            GLib.source_remove(this._timeoutId);
+            this._timeoutId = 0;
         }
     }
-    //);
-)
 
-/*
-function getSettings() {
-    let GioSSS = Gio.SettingsSchemaSource;
-    let schemaSource = GioSSS.new_from_directory(
-        this.dir.get_child("schemas").get_path(),
-        GioSSS.get_default(),
-        false
-    );
-    let schemaObj = schemaSource.lookup(
-        "org.gnome.shell.extensions.optimus-manager-indicator",
-        true
-    );
-    if (!schemaObj) {
-        throw new Error("Cannot find schemas");
+    async _refresh() {
+        if (this._busy)
+            return;
+        this._busy = true;
+        try {
+            const out = await run(['nvidia-smi',
+                '--query-gpu=temperature.gpu,utilization.gpu,utilization.memory',
+                '--format=csv,noheader,nounits'], this._cancellable);
+            if (this._cancellable.is_cancelled())
+                return;
+
+            const [temp, util, mem] = (out.split('\n')[0] ?? '').split(',').map(v => v.trim());
+            const ok = v => v && /^\d+(\.\d+)?$/.test(v);
+
+            this._tempLabel.text = ok(temp) ? `${temp}°C` : '--';
+            this._utilLabel.text = ok(util) ? `${util}%` : '--';
+            this._memLabel.text = ok(mem) ? `${mem}%` : '--';
+
+            if (this._mode === 'hybrid' && this._settings.get_boolean('dynamic-hybrid-icon'))
+                this._setIcon(util === '0' && mem === '0' ? 'intel' : 'nvidia');
+        } finally {
+            this._busy = false;
+        }
     }
-    return new Gio.Settings({ settings_schema: schemaObj });
-}
-*/
 
-function init() {
-    //ExtensionUtils.initTranslations("OptimusManagerIndicator");
-    return new OptimusManagerExtension();
+    destroy() {
+        this._cancellable.cancel();
+        if (this._timeoutId) {
+            GLib.source_remove(this._timeoutId);
+            this._timeoutId = 0;
+        }
+        if (this._settingsId) {
+            this._settings.disconnect(this._settingsId);
+            this._settingsId = 0;
+        }
+        this._settings = null;
+        super.destroy();
+    }
+});
+
+export default class OptimusManagerExtension extends Extension {
+    enable() {
+        this._indicator = new OptimusManagerIndicator(this);
+        Main.panel.addToStatusArea(this.uuid, this._indicator);
+    }
+
+    disable() {
+        this._indicator?.destroy();
+        this._indicator = null;
+    }
 }

@@ -1,9 +1,18 @@
 {
   "name": "Optimus Manager Indicator",
-  "description": "Intel/Hybrid/NVIDIA GPU Switch Note: The GPU mode activated doesn't show up in the options, by example: When you turn on the PC you are gonna be in Intel mode so Intel option is not gonna be shown. Note: Optimus Manager Indicator is made(for the moment) for Arch based distributions with optimus-manager.",
+  "description": "Intel/Hybrid/NVIDIA GPU switch and GPU temperature/utilization indicator. Supports optimus-manager, envycontrol and prime-select. The currently active GPU mode is not listed among the switch options.",
   "uuid": "optimus-manager-indicator@andr3slelouch.github.com",
-  "shell-version": ["3.36", "3.38", "40", "42", "43","44","45","46"],
-  "version": 8,
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51"
+  ],
+  "version": 9,
   "url": "https://github.com/andr3slelouch/Optimus-Manager-Indicator",
-  "settings-schema": "org.gnome.shell.extensions.optimus-manager-indicator"
+  "settings-schema": "org.gnome.shell.extensions.optimus-manager-indicator",
+  "gettext-domain": "OptimusManagerIndicator"
 }
