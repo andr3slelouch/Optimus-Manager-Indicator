@@ -27,6 +27,20 @@
             <summary>Flag to control if the GPU Memory utilization is displayed</summary>
             <description>If the flag is true the GPU Memory utilization icon and current state would be displayed in the panel</description>
         </key>
+        <key type="b" name="auto-attach-gpu">
+            <default>true</default>
+            <summary>Automatically attach the NVIDIA GPU outputs at login</summary>
+            <description>Works around GNOME Shell failing to open the NVIDIA GPU at login (EBUSY), which leaves HDMI/DisplayPort ports wired to it unusable until reboot. Requires the helper installed by install.sh.</description>
+        </key>
+        <key type="s" name="indicator-location">
+            <choices>
+                <choice value="panel"/>
+                <choice value="quick-settings"/>
+            </choices>
+            <default>"panel"</default>
+            <summary>Where the indicator is shown</summary>
+            <description>"panel" shows the indicator in the top bar; "quick-settings" shows it as a tile in the Quick Settings menu.</description>
+        </key>
         <key type="s" name="backend">
             <choices>
                 <choice value="auto"/>

@@ -1,0 +1,21 @@
+#!/bin/sh
+# Optimus Manager Indicator - GPU attach helper.
+#
+# On some hybrid laptops the GDM login screen still holds the NVIDIA DRM
+# device when the user session starts, so GNOME Shell fails to open it
+# (EBUSY) and never retries. Every port wired to the NVIDIA GPU (HDMI, DP...)
+# then stays dead until reboot. Re-sending the udev "add" event makes GNOME
+# Shell pick the GPU up, exactly like a hot-plugged external GPU.
+#
+# Run as root through pkexec. Takes no arguments on purpose.
+set -eu
+
+found=0
+for card in /sys/class/drm/card[0-9]*; do
+    case "${card##*/}" in *-*) continue ;; esac            # skip connectors
+    [ "$(cat "$card/device/vendor" 2>/dev/null)" = "0x10de" ] || continue
+    /usr/bin/udevadm trigger --action=add "$card"
+    found=1
+done
+
+[ "$found" -eq 1 ] || { echo "No NVIDIA DRM device found" >&2; exit 1; }

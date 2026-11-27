@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Optimus Manager Indicator</vendor>
+  <vendor_url>https://github.com/andr3slelouch/Optimus-Manager-Indicator</vendor_url>
+  <action id="com.github.andr3slelouch.optimus-manager-indicator.attach-gpu">
+    <description>Make GNOME Shell use the NVIDIA GPU outputs (HDMI/DisplayPort)</description>
+    <message>Authentication is required to detect external monitors on the NVIDIA GPU</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/bin/optimus-manager-indicator-attach-gpu</annotate>
+  </action>
+</policyconfig>

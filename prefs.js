@@ -24,11 +24,29 @@ export default class OptimusManagerPreferences extends ExtensionPreferences {
             settings.set_string('backend', backends[backendRow.selected]));
         backendGroup.add(backendRow);
 
+        const attachRow = new Adw.SwitchRow({
+            title: _('Fix external monitors at login'),
+            subtitle: _('Re-attach the NVIDIA GPU if GNOME Shell failed to open it, so HDMI/DisplayPort work without rebooting. Needs the helper installed by install.sh.'),
+        });
+        settings.bind('auto-attach-gpu', attachRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+        backendGroup.add(attachRow);
+
         const group = new Adw.PreferencesGroup({
             title: _('Panel'),
             description: _('Changes apply immediately.'),
         });
         page.add(group);
+
+        const locations = ['panel', 'quick-settings'];
+        const locationRow = new Adw.ComboRow({
+            title: _('Indicator location'),
+            subtitle: _('Show it in the top bar, or as a tile in the Quick Settings menu'),
+            model: Gtk.StringList.new([_('Top bar'), _('Quick Settings')]),
+        });
+        locationRow.selected = Math.max(0, locations.indexOf(settings.get_string('indicator-location')));
+        locationRow.connect('notify::selected', () =>
+            settings.set_string('indicator-location', locations[locationRow.selected]));
+        group.add(locationRow);
 
         const rows = [
             ['forced-mode', _('Always show GPU stats'),
