@@ -27,5 +27,16 @@
             <summary>Flag to control if the GPU Memory utilization is displayed</summary>
             <description>If the flag is true the GPU Memory utilization icon and current state would be displayed in the panel</description>
         </key>
+        <key type="s" name="backend">
+            <choices>
+                <choice value="auto"/>
+                <choice value="optimus-manager"/>
+                <choice value="envycontrol"/>
+                <choice value="prime-select"/>
+            </choices>
+            <default>"auto"</default>
+            <summary>GPU switching tool</summary>
+            <description>Which tool to use for detecting and switching the GPU mode. "auto" tries optimus-manager, then envycontrol, then prime-select.</description>
+        </key>
     </schema>
 </schemalist>

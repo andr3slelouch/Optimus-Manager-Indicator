@@ -56,7 +56,19 @@ function run(argv, cancellable = null) {
  * Detect which GPU switching tool is installed and the current mode.
  * Returns {tool, mode} where mode is intel|hybrid|nvidia|"" (unknown).
  */
-async function detectBackend(cancellable) {
+const BACKENDS = {
+    'optimus-manager': async c => {
+        const out = await run(['optimus-manager', '--print-mode'], c);
+        return out.match(/Current GPU mode\s*:\s*(\S+)/i)?.[1] ?? '';
+    },
+    'envycontrol': async c => (await run(['envycontrol', '--query'], c)).split('\n').pop() ?? '',
+    'prime-select': c => run(['prime-select', 'query'], c),
+};
+
+/**
+ * @param {string} preferred "auto" or a key of BACKENDS
+ */
+async function detectBackend(preferred, cancellable) {
     const normalize = m => ({
         integrated: 'intel',
         intel: 'intel',
@@ -65,18 +77,11 @@ async function detectBackend(cancellable) {
         nvidia: 'nvidia',
     })[m.toLowerCase()] ?? '';
 
-    if (GLib.find_program_in_path('optimus-manager')) {
-        const out = await run(['optimus-manager', '--print-mode'], cancellable);
-        const match = out.match(/Current GPU mode\s*:\s*(\S+)/i);
-        return {tool: 'optimus-manager', mode: normalize(match?.[1] ?? '')};
-    }
-    if (GLib.find_program_in_path('envycontrol')) {
-        const out = await run(['envycontrol', '--query'], cancellable);
-        return {tool: 'envycontrol', mode: normalize(out.split('\n').pop() ?? '')};
-    }
-    if (GLib.find_program_in_path('prime-select')) {
-        const out = await run(['prime-select', 'query'], cancellable);
-        return {tool: 'prime-select', mode: normalize(out)};
+    const order = preferred in BACKENDS ? [preferred] : Object.keys(BACKENDS);
+    for (const tool of order) {
+        if (!GLib.find_program_in_path(tool))
+            continue;
+        return {tool, mode: normalize(await BACKENDS[tool](cancellable))};
     }
     return {tool: null, mode: ''};
 }
@@ -118,15 +123,29 @@ class OptimusManagerDialog extends ModalDialog.ModalDialog {
         ]);
     }
 
-    _switch() {
+    async _switch() {
         this.close();
         const argv = switchCommand(this._tool, this._mode);
         if (!argv)
             return;
         try {
+            // optimus-manager: run prime-offload first and wait for it, as before.
             if (this._tool === 'optimus-manager' && GLib.find_program_in_path('prime-offload'))
-                Gio.Subprocess.new(['prime-offload'], Gio.SubprocessFlags.NONE);
-            Gio.Subprocess.new(argv, Gio.SubprocessFlags.NONE);
+                await run(['prime-offload']);
+            const proc = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDERR_PIPE);
+            const [, , stderr] = await new Promise((resolve, reject) =>
+                proc.communicate_utf8_async(null, null, (p, res) => {
+                    try {
+                        resolve(p.communicate_utf8_finish(res));
+                    } catch (e) {
+                        reject(e);
+                    }
+                }));
+            if (!proc.get_successful())
+                throw new Error(stderr?.trim() || _('Switching failed'));
+            if (this._tool !== 'optimus-manager')
+                Main.notify(_('Optimus Manager Indicator'),
+                    _('Switched to %s. Reboot to apply.').replace('%s', this._mode.toUpperCase()));
         } catch (e) {
             Main.notifyError(_('Optimus Manager Indicator'), e.message);
         }
@@ -163,14 +182,19 @@ class OptimusManagerIndicator extends PanelMenu.Button {
         this._setIcon('nvidia');
         this._buildMenu();
 
-        this._settingsId = this._settings.connect('changed', () => this._applySettings());
+        this._settingsId = this._settings.connect('changed', (_s, key) => {
+            if (key === 'backend')
+                this._init_async().catch(logError);
+            else
+                this._applySettings();
+        });
         this._applySettings();
 
         this._init_async().catch(logError);
     }
 
     async _init_async() {
-        const {tool, mode} = await detectBackend(this._cancellable);
+        const {tool, mode} = await detectBackend(this._settings.get_string('backend'), this._cancellable);
         if (this._cancellable.is_cancelled())
             return;
         this._tool = tool;

@@ -1,5 +1,6 @@
 import Adw from 'gi://Adw';
 import Gio from 'gi://Gio';
+import Gtk from 'gi://Gtk';
 
 import {ExtensionPreferences, gettext as _} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
@@ -9,6 +10,20 @@ export default class OptimusManagerPreferences extends ExtensionPreferences {
         window._settings = settings;
 
         const page = new Adw.PreferencesPage();
+        const backendGroup = new Adw.PreferencesGroup({title: _('GPU switching')});
+        page.add(backendGroup);
+        const backends = ['auto', 'optimus-manager', 'envycontrol', 'prime-select'];
+        const labels = [_('Automatic'), 'optimus-manager', 'envycontrol', 'prime-select'];
+        const backendRow = new Adw.ComboRow({
+            title: _('Switching tool'),
+            subtitle: _('Automatic tries optimus-manager, then envycontrol, then prime-select'),
+            model: Gtk.StringList.new(labels),
+        });
+        backendRow.selected = Math.max(0, backends.indexOf(settings.get_string('backend')));
+        backendRow.connect('notify::selected', () =>
+            settings.set_string('backend', backends[backendRow.selected]));
+        backendGroup.add(backendRow);
+
         const group = new Adw.PreferencesGroup({
             title: _('Panel'),
             description: _('Changes apply immediately.'),

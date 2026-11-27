@@ -14,6 +14,17 @@ GNOME Shell extension to Intel/Hybrid/NVIDIA GPU switch and show GPU status only
 
 [Optimus Manager Indicator]: https://extensions.gnome.org/extension/2908/optimus-manager-indicator/
 
+### Manual install (from source)
+
+```bash
+git clone https://github.com/andr3slelouch/Optimus-Manager-Indicator.git
+cd Optimus-Manager-Indicator
+./install.sh
+```
+
+Then log out and back in (Wayland) or restart GNOME Shell with Alt+F2 → `r` (X11).
+To remove it: `./install.sh --uninstall`.
+
 Note: The GPU mode activated doesn't show up in the options, by example: When you turn on the PC you are gonna be in Intel mode so Intel option is not gonna be shown.
 
 ### Porting to Gnome 46
